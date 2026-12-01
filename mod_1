@@ -1,0 +1,204 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+# In[ ]:
+
+
+import importlib
+import sys
+from pathlib import Path
+
+print("Python version:", sys.version)
+
+CODE = Path.cwd().resolve()
+assert (CODE / "common.py").is_file(), f"Place common.py in {CODE} first"
+
+if str(CODE) not in sys.path:
+    sys.path.insert(0, str(CODE))
+
+import image
+import share_card as share_card_module
+
+importlib.reload(share_card_module)
+importlib.reload(image)
+
+from common import asset_record, metrics, output_dir, setup_endpoint, wait_ready, write_json
+from image import ImageGenerator, image_comparison, share_card
+from models import SANA
+
+BASE_URL, TOKEN = setup_endpoint()
+print("Loaded from:", CODE)
+print("Using BASE_URL:", BASE_URL)
+
+
+# In[ ]:
+
+
+import os
+from pathlib import Path
+
+env_path = Path.cwd().resolve() / ".env"
+base_url = "TOKEN_VALUE"
+token = "AUTH"
+
+env_path.write_text(
+    f'BASE_URL="{base_url}"\nTOKEN="{token}"\n',
+    encoding="utf-8",
+)
+os.chmod(env_path, 0o600)
+print("Updated:", env_path)
+
+
+# In[1]:
+
+
+#Validation
+BASE_URL, TOKEN = setup_endpoint()
+print("Active BASE_URL:", BASE_URL)
+models = wait_ready(BASE_URL, TOKEN, deadline_s=600)
+print("Served models:", [m.get("id") for m in models["data"]])
+
+
+# In[ ]:
+
+
+import json
+import time
+from IPython.display import Image, display
+
+# --- 1. Measure readiness wait time ---
+ready_t0 = time.perf_counter()
+models = wait_ready(BASE_URL, TOKEN, deadline_s=600)
+readiness_wait_s = time.perf_counter() - ready_t0
+
+print("Served models:", [m.get("id") for m in models["data"]])
+print(f"Readiness wait time: {readiness_wait_s:.2f} s")
+
+# --- 2. Homework 1 configuration ---
+ENDPOINT_GPU = "H200 SXM (preemptible spot, eu-west1)"
+HOURLY_RATE_USD = 1.20  # Replace with the live spot rate shown in Nebius for eu-west1
+EXTRA_STARTUP_S = 0.0
+EXTRA_MODEL_LOAD_S = 0.0
+SEED = 7
+NUM_ASSETS = 10
+N_PROJECTED = 1000
+
+TITLE = "Christmas Greetings Cards Factory"
+SUBJECT = "a small red fox with a white chest, round brass spectacles and a green knitted scarf"
+STYLE = "watercolor storybook illustration, soft painterly texture, no text"
+
+prompts = [
+    f"{SUBJECT}. Sits in the snow under a starry night sky, holding a brass telescope. {STYLE}",
+    f"{SUBJECT}. Sitting in front of a wooden desk with a laptop, warm lamp light. {STYLE}",
+    f"{SUBJECT}. Decorating a small pine tree with warm fairy lights indoors. {STYLE}",
+    f"{SUBJECT}. Wrapping a small gift box tied with ribbon on a wooden table. {STYLE}",
+    f"{SUBJECT}. Walking along a snowy village path at twilight with lantern glow. {STYLE}",
+    f"{SUBJECT}. Sipping warm tea beside a frosty window overlooking snow. {STYLE}",
+    f"{SUBJECT}. Reading a leather-bound storybook by a cozy fireplace. {STYLE}",
+    f"{SUBJECT}. Sketching winter scenes in a notebook under tall pine trees. {STYLE}",
+    f"{SUBJECT}. Standing outside a cozy cottage door in gently falling snow. {STYLE}",
+    f"{SUBJECT}. Looking up at winter stars through a brass telescope on a hill. {STYLE}",
+]
+assert len(prompts) == NUM_ASSETS
+
+# --- 3. Generate 10 assets & measure per-asset generation latency ---
+generator = ImageGenerator(BASE_URL, TOKEN)
+folder = output_dir(None)
+
+paths = []
+gen_times_s = []
+records = []
+
+run_t0 = time.perf_counter()
+for idx, prompt in enumerate(prompts):
+    out_path = folder / f"hw1-asset-{idx:03d}.png"
+    gen_t0 = time.perf_counter()
+    generator.generate_image(prompt, out=out_path, seed=SEED + idx, size="512x512")
+    measured_s = time.perf_counter() - gen_t0
+    reported_s = getattr(generator, "last_s", None)
+    asset_s = float(reported_s) if reported_s is not None else measured_s
+
+    paths.append(out_path)
+    gen_times_s.append(round(asset_s, 4))
+
+    rec = asset_record(out_path)
+    rec["index"] = idx
+    rec["seed"] = SEED + idx
+    rec["prompt"] = prompt
+    rec["generation_s"] = round(asset_s, 4)
+    rec["wall_generation_s"] = round(measured_s, 4)
+    records.append(rec)
+
+batch_wall_s = time.perf_counter() - run_t0
+
+print(f"Generated {len(paths)} assets in {folder}")
+print("Per-asset generation times (s):", gen_times_s)
+display(Image(data=image_comparison(paths[:5])))
+display(Image(data=image_comparison(paths[5:])))
+
+card_path = share_card(paths[:3], TITLE, out=folder / "hw1-share-card.png")
+display(Image(filename=str(card_path)))
+
+# --- 4. Fixed vs. per-asset cost breakdown & N = 1000 projection ---
+rate_per_s = HOURLY_RATE_USD / 3600.0
+
+fixed_run_s = readiness_wait_s + EXTRA_STARTUP_S + EXTRA_MODEL_LOAD_S
+total_gen_s = sum(gen_times_s)
+avg_gen_s = total_gen_s / NUM_ASSETS
+total_billed_run_s = fixed_run_s + total_gen_s
+
+fixed_cost_usd = fixed_run_s * rate_per_s
+gen_cost_10_usd = total_gen_s * rate_per_s
+total_cost_10_usd = fixed_cost_usd + gen_cost_10_usd
+cost_per_asset_10_usd = total_cost_10_usd / NUM_ASSETS
+
+projected_gen_s_n1000 = N_PROJECTED * avg_gen_s
+projected_total_s_n1000 = fixed_run_s + projected_gen_s_n1000
+projected_total_cost_n1000_usd = projected_total_s_n1000 * rate_per_s
+projected_cost_per_asset_n1000_usd = projected_total_cost_n1000_usd / N_PROJECTED
+marginal_gen_cost_per_asset_usd = avg_gen_s * rate_per_s
+
+summary = {
+    "gpu": ENDPOINT_GPU,
+    "endpoint_url": BASE_URL,
+    "hourly_rate_usd": HOURLY_RATE_USD,
+    "rate_usd_per_second": round(rate_per_s, 8),
+    "num_assets_measured": NUM_ASSETS,
+    "timings_s": {
+        "readiness_wait_s": round(readiness_wait_s, 4),
+        "extra_startup_s": round(EXTRA_STARTUP_S, 4),
+        "extra_model_load_s": round(EXTRA_MODEL_LOAD_S, 4),
+        "fixed_run_time_s": round(fixed_run_s, 4),
+        "per_asset_generation_s": gen_times_s,
+        "total_generation_s": round(total_gen_s, 4),
+        "avg_generation_s": round(avg_gen_s, 4),
+        "batch_wall_time_s": round(batch_wall_s, 4),
+        "total_estimated_run_s": round(total_billed_run_s, 4),
+    },
+    "costs_usd": {
+        "fixed_cost_per_run": round(fixed_cost_usd, 6),
+        "generation_cost_10_assets": round(gen_cost_10_usd, 6),
+        "total_cost_10_assets": round(total_cost_10_usd, 6),
+        "cost_per_asset_at_n10": round(cost_per_asset_10_usd, 6),
+        "marginal_generation_cost_per_asset": round(marginal_gen_cost_per_asset_usd, 6),
+        "projected_total_cost_at_n1000": round(projected_total_cost_n1000_usd, 6),
+        "projected_cost_per_asset_at_n1000": round(projected_cost_per_asset_n1000_usd, 6),
+    },
+    "assets": records,
+}
+
+m = metrics(
+    {"model": generator.model, "num_assets": NUM_ASSETS, "seed_start": SEED, "params": SANA.params},
+    mode="endpoint",
+)
+m["env"]["gpu"] = ENDPOINT_GPU
+m["hw1_summary"] = summary
+m["status"] = "completed"
+
+write_json(folder / "metrics.json", m)
+write_json(folder / "hw1-cost-summary.json", summary)
+
+print("\n--- Homework 1 Timing & Cost Summary ---")
+print(json.dumps(summary["timings_s"], indent=2))
+print(json.dumps(summary["costs_usd"], indent=2))
+
